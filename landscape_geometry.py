@@ -1,0 +1,293 @@
+"""
+Figure 2: Loss Landscape Geometry — Fixed-State vs. State-Adapted (Profiled) Surfaces.
+
+Directly validates Section 3.2 and Appendix A.3 on the main SIR benchmark
+(beta = 0.3, gamma = 0.1, r = 0.2, y0 = [0.99, 0.01, 0.00]) over the early
+pre-peak horizon [0, 15] days:
+  (a) Fixed-state single-equation physics loss (f_I only) -> ill-conditioned valley.
+  (b) Fixed-state full three-residual physics loss (f_S, f_I, f_R) -> well-conditioned (kappa ~ 3).
+  (c) State-adapted (ODE-profiled) data loss on I(t) -> restores ill-conditioned valley.
+
+Outputs:
+  figures/fig2_loss_landscape.pdf
+  figures/fig2_loss_landscape.png
+"""
+
+from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from scipy.integrate import solve_ivp
+
+# ==============================================================================
+# 1. Configuration & Publication Styling
+# ==============================================================================
+BETA_TRUE = 0.30
+GAMMA_TRUE = 0.10
+R_TRUE = BETA_TRUE - GAMMA_TRUE  # Net growth rate = 0.20
+Y0 = np.array([0.99, 0.01, 0.00])
+
+T_MAX = 15.0         # Early pre-peak horizon (exponential onset -> onset of depletion)
+N_POINTS = 151       # Uniform collocation / observation grid (dt = 0.1 day)
+GRID_SIZE = 100      # 100 x 100 parameter sweep for smooth contours
+BETA_BOUNDS = (0.10, 0.60)
+GAMMA_BOUNDS = (0.00, 0.35)
+TAU_RANK = 1e-6
+
+OUT_DIR = Path("figures")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+    "font.size": 12,
+    "axes.labelsize": 13,
+    "axes.titlesize": 13,
+    "xtick.labelsize": 11,
+    "ytick.labelsize": 11,
+    "legend.fontsize": 12,
+    "pdf.fonttype": 42,   # Editable TrueType text in vector PDF
+    "ps.fonttype": 42,
+})
+
+
+# ==============================================================================
+# 2. SIR Dynamics & Exact Forward Sensitivity ODEs
+# ==============================================================================
+def sir_rhs(t, y, beta, gamma):
+    S, I, R = y
+    return [-beta * S * I, beta * S * I - gamma * I, gamma * I]
+
+
+def sir_with_sensitivities(t, z, beta, gamma):
+    """
+    Integrates state u = (S, I, R) together with exact forward sensitivities
+    du/dbeta = (Sb, Ib, Rb) and du/dgamma = (Sg, Ig, Rg).
+    """
+    S, I, R, Sb, Ib, Rb, Sg, Ig, Rg = z
+
+    dS = -beta * S * I
+    dI = beta * S * I - gamma * I
+    dR = gamma * I
+
+    dSb = -beta * I * Sb - beta * S * Ib - S * I
+    dIb = beta * I * Sb + (beta * S - gamma) * Ib + S * I
+    dRb = gamma * Ib
+
+    dSg = -beta * I * Sg - beta * S * Ig
+    dIg = beta * I * Sg + (beta * S - gamma) * Ig - I
+    dRg = gamma * Ig + I
+
+    return [dS, dI, dR, dSb, dIb, dRb, dSg, dIg, dRg]
+
+
+def rk4_integrate(rhs, t_eval, y0, args=()):
+    """Fixed-step classical 4th-order Runge-Kutta matching Section 4."""
+    y = np.zeros((len(y0), len(t_eval)), dtype=np.float64)
+    y[:, 0] = y0
+    for k in range(len(t_eval) - 1):
+        t = t_eval[k]
+        dt = t_eval[k + 1] - t
+        yk = y[:, k]
+        k1 = np.asarray(rhs(t, yk, *args))
+        k2 = np.asarray(rhs(t + 0.5 * dt, yk + 0.5 * dt * k1, *args))
+        k3 = np.asarray(rhs(t + 0.5 * dt, yk + 0.5 * dt * k2, *args))
+        k4 = np.asarray(rhs(t + dt, yk + dt * k3, *args))
+        y[:, k + 1] = yk + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    return y
+
+
+def spectral_diagnostics(H, tau=TAU_RANK):
+    """Compute the five spectral diagnostics defined in Section 3.2."""
+    eigvals = np.linalg.eigvalsh(H)
+    lam_min = float(max(eigvals[0], 0.0)) # avoid negatives due to numerical roundoff
+    lam_max = float(max(eigvals[1], 0.0))
+    kappa = lam_max / lam_min if lam_min > 0 else np.inf
+    rank_tau = int(np.sum(eigvals > tau * lam_max))
+    log10_det = float(np.log10(lam_min * lam_max)) if lam_min * lam_max > 0 else -np.inf
+    return {
+        "lam_min": lam_min,
+        "lam_max": lam_max,
+        "kappa": kappa,
+        "rank_tau": rank_tau,
+        "log10_det": log10_det,
+    }
+
+
+# ==============================================================================
+# 3. Compute Reference Solution, Exact Curvature Matrices, and 2D Surfaces
+# ==============================================================================
+def compute_landscapes():
+    t_eval = np.linspace(0.0, T_MAX, N_POINTS)
+
+    # Reference trajectory and exact forward sensitivities via RK4
+    z0 = np.concatenate([Y0, np.zeros(6)])
+    sol_ref = rk4_integrate(sir_with_sensitivities, t_eval, z0, args=(BETA_TRUE, GAMMA_TRUE))
+    S_ref, I_ref, R_ref = sol_ref[0], sol_ref[1], sol_ref[2]
+    Ib_ref, Ig_ref = sol_ref[4], sol_ref[7]
+
+    # Exact time derivatives along reference trajectory
+    dS_ref = -BETA_TRUE * S_ref * I_ref
+    dI_ref = BETA_TRUE * S_ref * I_ref - GAMMA_TRUE * I_ref
+    dR_ref = GAMMA_TRUE * I_ref
+
+    # Exact local Gauss-Newton curvature matrices (empirical MSE 2/N scaling, Appendix A.1)
+    SI = S_ref * I_ref
+    a = np.mean(SI ** 2)
+    b = np.mean(I_ref ** 2)
+    c = np.mean(S_ref * (I_ref ** 2))
+
+    H_fI_fixed = 2.0 * np.array([[a, -c], [-c, b]])
+    H_full_fixed = 2.0 * np.array([[2.0 * a, -c], [-c, 2.0 * b]])
+
+    J_I_rho = np.column_stack([Ib_ref, Ig_ref])
+    H_ode_profiled = (2.0 / N_POINTS) * (J_I_rho.T @ J_I_rho)
+
+    diagnostics = {
+        "Fixed-state (f_I only)": spectral_diagnostics(H_fI_fixed),
+        "Fixed-state (f_S, f_I, f_R)": spectral_diagnostics(H_full_fixed),
+        "Profiled data loss (ODE)": spectral_diagnostics(H_ode_profiled),
+    }
+
+    # Parameter grid
+    beta_vals = np.linspace(*BETA_BOUNDS, GRID_SIZE)
+    gamma_vals = np.linspace(*GAMMA_BOUNDS, GRID_SIZE)
+    B, G = np.meshgrid(beta_vals, gamma_vals)
+
+    # Panel (a) & (b): Vectorized fixed-state physics losses
+    # Broadcast shapes: (GRID_SIZE, GRID_SIZE, N_POINTS)
+    f_S = dS_ref[None, None, :] + B[:, :, None] * SI[None, None, :]
+    f_I = dI_ref[None, None, :] - B[:, :, None] * SI[None, None, :] + G[:, :, None] * I_ref[None, None, :]
+    f_R = dR_ref[None, None, :] - G[:, :, None] * I_ref[None, None, :]
+
+    loss_phys_fI = np.mean(f_I ** 2, axis=-1)
+    loss_phys_full = np.mean(f_S ** 2 + f_I ** 2 + f_R ** 2, axis=-1)
+
+    # Panel (c): State-adapted (ODE-profiled) data loss on I(t)
+    loss_data_prof = np.zeros_like(B)
+    for i in range(GRID_SIZE):
+        for j in range(GRID_SIZE):
+            sol_test = solve_ivp(
+                sir_rhs,
+                (0.0, T_MAX),
+                Y0,
+                args=(B[i, j], G[i, j]),
+                t_eval=t_eval,
+                method="RK45",
+                rtol=1e-9,
+                atol=1e-11,
+            )
+            loss_data_prof[i, j] = np.mean((sol_test.y[1] - I_ref) ** 2)
+
+    return B, G, beta_vals, [loss_phys_fI, loss_phys_full, loss_data_prof], diagnostics, (S_ref[-1], I_ref[-1])
+
+
+# ==============================================================================
+# 4. Plot Publication Figure
+# ==============================================================================
+def plot_figure():
+    B, G, beta_vals, landscapes, diagnostics, (S_end, I_end) = compute_landscapes()
+
+    # Print exact quantitative diagnostics for Section 5.1 text / Table
+    print(f"Reference SIR: beta={BETA_TRUE}, gamma={GAMMA_TRUE}, T={T_MAX}d "
+          f"(S(T)={S_end:.4f}, I(T)={I_end:.4f}, N={N_POINTS})")
+    print("-" * 82)
+    print(f"{'Surface':<30} {'lam_min':>11} {'lam_max':>11} {'kappa':>10} {'rank':>6} {'log10_det':>10}")
+    print("-" * 82)
+    for name, d in diagnostics.items():
+        print(f"{name:<30} {d['lam_min']:11.3e} {d['lam_max']:11.3e} "
+              f"{d['kappa']:10.2f} {d['rank_tau']:6d} {d['log10_det']:10.2f}")
+    print("-" * 82)
+
+    # Shared log10 scale clamped to a clean floor so exact zeros don't distort range
+    eps = 1e-8
+    log_surfaces = [np.log10(np.maximum(L, eps)) for L in landscapes]
+    vmin = -8.0
+    vmax = float(np.ceil(max(arr.max() for arr in log_surfaces) * 2) / 2)
+    levels = np.linspace(vmin, vmax, 25)
+
+    fig = plt.figure(figsize=(15.5, 4.9), dpi=300)
+    gs = gridspec.GridSpec(1, 4, width_ratios=[1, 1, 1, 0.045], wspace=0.14)
+
+    panel_titles = [
+        r"(a) Fixed-State $\mathcal{L}_{\mathrm{phys}}^{(f_I)}$ ($f_I$ only)",
+        r"(b) Fixed-State $\mathcal{L}_{\mathrm{phys}}$ ($f_S, f_I, f_R$)",
+        r"(c) Profiled $\mathcal{L}_{\mathrm{data}}^{\mathrm{prof}}$ (State-Adapted)",
+    ]
+    diag_keys = list(diagnostics.keys())
+
+    valley_handle = None
+    truth_handle = None
+    cf = None
+
+    for idx in range(3):
+        ax = fig.add_subplot(gs[idx])
+        cf = ax.contourf(
+            B, G, log_surfaces[idx],
+            levels=levels, cmap="magma_r", vmin=vmin, vmax=vmax, extend="both",
+        )
+        # Subtle white contour lines for grayscale readability
+        ax.contour(
+            B, G, log_surfaces[idx],
+            levels=levels[::2], colors="white", linewidths=0.45, alpha=0.30,
+        )
+
+        # Equal net growth rate line: beta - gamma = r_true
+        valley_handle, = ax.plot(
+            beta_vals, beta_vals - R_TRUE,
+            color="#E0E0E0", linestyle="--", linewidth=2.2, alpha=0.85,
+            label=rf"$\beta - \gamma = {R_TRUE:.1f}$ (constant net growth rate)",
+        )
+
+        # Ground truth marker
+        truth_handle, = ax.plot(
+            BETA_TRUE, GAMMA_TRUE,
+            marker="*", color="#00E5FF", markersize=16,
+            markeredgecolor="black", markeredgewidth=1.0, linestyle="None",
+            label=rf"Reference ($\beta = {BETA_TRUE:.1f},\,\gamma = {GAMMA_TRUE:.1f}$)",
+        )
+
+        # Quantitative badge with local condition number kappa
+        k_val = diagnostics[diag_keys[idx]]["kappa"]
+        k_str = rf"$\kappa = {k_val:.1f}$" if k_val < 100 else rf"$\kappa = {k_val:,.0f}$"
+        ax.text(
+            0.04, 0.94, k_str,
+            transform=ax.transAxes, va="top", ha="left",
+            fontsize=11, fontweight="bold", color="white",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="black", alpha=0.55, edgecolor="none"),
+        )
+
+        ax.set_title(panel_titles[idx], pad=10)
+        ax.set_xlabel(r"Transmission Rate ($\beta$)")
+        if idx == 0:
+            ax.set_ylabel(r"Recovery Rate ($\gamma$)")
+        else:
+            ax.set_yticklabels([])
+
+        ax.set_xlim(*BETA_BOUNDS)
+        ax.set_ylim(*GAMMA_BOUNDS)
+
+    # Shared colorbar
+    cax = fig.add_subplot(gs[3])
+    cb = fig.colorbar(cf, cax=cax, format="%.1f")
+    cb.set_label(r"$\log_{10}(\mathrm{Loss})$", labelpad=8)
+
+    # Clean top legend without tight_layout conflicts
+    fig.legend(
+        handles=[valley_handle, truth_handle],
+        loc="upper center", bbox_to_anchor=(0.48, 0.99),
+        ncol=2, frameon=True, facecolor="#24104F", edgecolor="none",
+        labelcolor="white", handlelength=2.4,
+    )
+    fig.subplots_adjust(left=0.06, right=0.92, bottom=0.14, top=0.80)
+
+    pdf_path = OUT_DIR / "fig2_loss_landscape.pdf"
+    png_path = OUT_DIR / "fig2_loss_landscape.png"
+    fig.savefig(pdf_path, bbox_inches="tight")
+    fig.savefig(png_path, dpi=300, bbox_inches="tight")
+    print(f"Saved: {pdf_path} and {png_path}")
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    plot_figure()
