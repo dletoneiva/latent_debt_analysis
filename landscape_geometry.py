@@ -1,5 +1,5 @@
 """
-Figure 2: Loss Landscape Geometry & Cumulative Spectral Diagnostics.
+Experiment 1 (Part 1): Loss Landscape Geometry & Cumulative Spectral Diagnostics.
 
 Directly validates Section 3.2 and Appendix A.3 on the main SIR benchmark
 (beta = 0.3, gamma = 0.1, r = 0.2, y0 = [0.99, 0.01, 0.00]) over the early
